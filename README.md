@@ -19,7 +19,8 @@ Requires Windows 11 22H2 or later. Transparency effects must be on (Settings > P
 Like every acrylic window, it turns opaque while inactive.
 
 If the mod is enabled while Task Manager is open, the header of the page shown becomes transparent after the next
-page switch (or restart Task Manager). Disabling the mod puts Task Manager back as it was.
+page switch (or restart Task Manager). Disabling the mod puts Task Manager back as it was, except the row font, which stays until Task Manager is
+restarted.
 
 Settings: the opacity of the tint behind the lists, and whether the rows use the XAML font (Segoe UI Variable).
 
