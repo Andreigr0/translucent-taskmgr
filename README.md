@@ -18,8 +18,8 @@ Install it from Windhawk (search for "Translucent Task Manager"), or create a ne
 Requires Windows 11 22H2 or later. Transparency effects must be on (Settings > Personalization > Colors).
 Like every acrylic window, it turns opaque while inactive.
 
-If the mod is enabled while Task Manager is open and maximized, the header of the page shown becomes transparent
-after the next page switch. Disabling the mod puts Task Manager back as it was, except the row font, which stays
+If the mod is enabled while Task Manager is open and minimized, maximized or snapped, the header of the page shown
+becomes transparent after the next page switch. Disabling the mod puts Task Manager back as it was, except the row font, which stays
 until Task Manager is restarted.
 
 Settings: the opacity of the tint behind the lists, and whether the rows use the XAML font (Segoe UI Variable).
