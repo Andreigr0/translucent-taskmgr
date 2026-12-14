@@ -104,6 +104,10 @@ How it works:
 #include <vector>
 
 namespace xaml {
+constexpr UINT_PTR kFindPageTimer = 0x7469;
+constexpr UINT_PTR kRestoreSizeTimer = 0x746A;
+void FindPageNow(HWND main);
+void PutSizeBack();
 void ClearPageBackgroundBrush();
 void Restore();
 void FindCurrentPage(HWND main);
@@ -125,7 +129,9 @@ constexpr UINT_PTR kSubclassId = 0x7467;  // 'tg'
 
 // Windows subclassed by the mod. A subclass can only be removed on its window's thread, so on unload
 // each is sent kUnsubclassMessage; a callback left behind would run in the unloaded module.
-std::unordered_set<HWND> g_subclassed;  // Guarded by g_mutex (declared below).
+// Disjoint sets, guarded by g_mutex. A settings change only needs the main windows.
+std::unordered_set<HWND> g_mainWindows;
+std::unordered_set<HWND> g_trackedChildren;
 UINT kUnsubclassMessage;  // Registered in Wh_ModInit, not under the loader lock.
 UINT kRelayoutMessage;    // Posted to the main window when the row font setting changes.
 // Settings: read on the engine thread (init, settings change), used on the UI thread.
@@ -161,6 +167,7 @@ struct BarPart {
 // The scroll bars of one window (a ScrollBar control, or a list view's own) as the mod draws them.
 struct ScrollBarView {
     ListSurface image;  // The whole window; only the scroll bars are shown.
+    HWND panePage = nullptr;  // Index key for a horizontal DirectUI scroll control.
     BarPart parts[2];
     int count = 0;
     bool laidOut = false;   // Read by UpdateScrollBars at least once.
@@ -190,6 +197,7 @@ std::unordered_map<HWND, std::vector<RECT>> g_pendingClears;
 std::unordered_map<HWND, ListSurface> g_surfaces;
 // Scroll bars, drawn by the mod (see the scroll bar section). Guarded by g_mutex.
 std::unordered_map<HWND, ScrollBarView> g_scrollBars;
+std::unordered_map<HWND, std::unordered_set<HWND>> g_paneBars;
 // Windows whose captured text did not reach their image (copied in a way the hooks do not follow,
 // as on some Task Manager builds): GDI draws their text, so it is never lost (see LostText).
 // Guarded by g_mutex.
@@ -203,16 +211,22 @@ ReleaseDC_t ReleaseDC_Original = ReleaseDC;  // Replaced by the hook's trampolin
 using BitBlt_t = decltype(&BitBlt);
 BitBlt_t BitBlt_Original = BitBlt;  // Replaced by the hook's trampoline.
 
-bool HasClass(HWND hwnd, const wchar_t* className) {
-    WCHAR name[32];
-    return GetClassNameW(hwnd, name, ARRAYSIZE(name)) && wcscmp(name, className) == 0;
+template <size_t N>
+bool HasClass(HWND hwnd, const wchar_t (&className)[N]) {
+    // One extra character distinguishes a longer class with the same prefix.
+    WCHAR name[N + 1];
+    return GetClassNameW(hwnd, name, ARRAYSIZE(name)) == int(N - 1) && wcscmp(name, className) == 0;
+}
+
+bool IsHostWindow(HWND hwnd) {
+    return HasClass(hwnd, L"NativeHWNDHost");
 }
 
 // Every GDI-painted window inside a DirectUI page host: the grids, the list views of Details and
 // Services, the charts of Performance. They all paint into the invisible host.
 bool IsListWindow(HWND hwnd) {
     for (HWND parent = GetParent(hwnd); parent; parent = GetParent(parent)) {
-        if (HasClass(parent, L"NativeHWNDHost")) {
+        if (IsHostWindow(parent)) {
             return true;
         }
     }
@@ -243,6 +257,11 @@ bool EnsureSurface(ListSurface& s, HDC reference, int width, int height) {
         return false;
     }
     s.oldBitmap = SelectObject(s.dc, s.bitmap);
+    if (!s.oldBitmap || s.oldBitmap == HGDI_ERROR) {
+        Wh_Log(L"Selecting surface bitmap failed: %u", GetLastError());
+        FreeSurface(s);
+        return false;
+    }
     s.width = width;
     s.height = height;
     return true;
@@ -355,22 +374,28 @@ void RebuildAlpha(HWND hwnd, ListSurface& s, const RECT& rc) {
     // A small repainted rect can be mostly text, so the background is taken from large repaints only
     // (the rest of the buffer already holds rebuilt pixels).
     LONG area = (rc.right - rc.left) * (rc.bottom - rc.top);
-    if (s.inheritsBackground) {
-        // Set by the caller from the page underneath.
-    } else if (!s.hasBackground || area * 2 >= s.width * s.height) {
+    if (!s.inheritsBackground && (!s.hasBackground || area * 2 >= s.width * s.height)) {
         s.background = DominantColor(s, rc, HasClass(hwnd, L"DirectUIHWND"));
         s.hasBackground = true;
+    }
+    int tint = g_tintAlpha;  // One value for the whole rebuild: the setting can change meanwhile.
+    s.tint = tint;
+    if (tint == 255) {
+        // Fully opaque: RGB is unchanged. The simple loop can be vectorized.
+        for (int y = rc.top; y < rc.bottom; ++y) {
+            DWORD* row = s.bits + y * s.width;
+            for (int x = rc.left; x < rc.right; ++x) row[x] |= 0xFF000000u;
+        }
+        return;
     }
     static thread_local AlphaTables tables;
     static thread_local DWORD tablesFor = 0xFFFFFFFF;
     static thread_local int tablesTint = -1;
-    int tint = g_tintAlpha;  // One value for the whole rebuild: the setting can change meanwhile.
     if (tablesFor != s.background || tablesTint != tint) {
         BuildAlphaTables(s.background, tint, tables);
         tablesFor = s.background;
         tablesTint = tint;
     }
-    s.tint = tint;
     const AlphaTables& t = tables;
     // Runs of one colour (the background, row fills) are most of the pixels: the previous result is
     // reused (a maximized 4K page is rebuilt on every scroll step).
@@ -401,10 +426,6 @@ void RebuildAlpha(HWND hwnd, ListSurface& s, const RECT& rc) {
     }
 }
 
-bool IsHostWindow(HWND hwnd) {
-    return HasClass(hwnd, L"NativeHWNDHost");
-}
-
 // Task Manager makes the list host a layered child (faded in by SetWindowOpacity 0 -> 255 on a
 // timer, DataGridNativeHWNDHost::OnMessage). A layered child with constant opacity drops per-pixel
 // alpha, but it must stay layered: input over XAML islands is routed by composition visuals, and
@@ -417,11 +438,8 @@ bool IsMainWindow(HWND hwnd);
 
 // The main window is only changed while subclassed: its unsubclass message undoes the changes.
 bool IsSubclassedMain(HWND hwnd) {
-    if (!IsMainWindow(hwnd)) {
-        return false;
-    }
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    return g_subclassed.count(hwnd) != 0;
+    return g_mainWindows.contains(hwnd);
 }
 
 // For the windows inside it: hosts, lists and charts.
@@ -467,6 +485,7 @@ struct DesktopInterop : IUnknown {
 thread_local HWND g_transparentBridge;
 thread_local SIZE g_captionSize;
 thread_local DWORD g_captionPixel;
+thread_local bool g_captionZoomed;
 
 // DWM keeps the caption glyphs below the client. Leave their actual theme masks
 // clear in the tint rather than drawing duplicate buttons over the system ones.
@@ -577,9 +596,11 @@ void UncoverCaption(HWND main, ListSurface& strip) {
     uncover(5, g_masks.close, -1);
 }
 
+constexpr wchar_t kTitleBridgeClass[] = L"Windows.UI.Composition.DesktopWindowContentBridge";
+
 void RestoreTitleBridge(HWND main) {
     HWND bridge = std::exchange(g_transparentBridge, nullptr);
-    if (bridge && GetParent(bridge) == main && HasClass(bridge, L"Windows.UI.Composition.DesktopWindowContentBridge")) {
+    if (bridge && GetParent(bridge) == main && HasClass(bridge, kTitleBridgeClass)) {
         auto style = GetWindowLongPtrW(bridge, GWL_EXSTYLE);
         if (!SetWindowLongPtrW(bridge, GWL_EXSTYLE, style & ~WS_EX_TRANSPARENT)) {
             Wh_Log(L"Restoring title bridge failed: %u", GetLastError());
@@ -641,7 +662,7 @@ void ComposeCaption(HWND main, ListSurface& strip, int iconArea, DWORD pixel) {
 
 HWND FindTitleBridge(HWND main, int height, RECT& r) {
     HWND bridge = nullptr;
-    while ((bridge = FindWindowExW(main, bridge, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr))) {
+    while ((bridge = FindWindowExW(main, bridge, kTitleBridgeClass, nullptr))) {
         if (!IsWindowVisible(bridge) || !GetWindowRect(bridge, &r)) continue;
         MapWindowPoints(nullptr, main, reinterpret_cast<POINT*>(&r), 2);
         if (r.top < 0 || r.top >= height || r.bottom <= r.top || r.right <= r.left) continue;
@@ -682,7 +703,9 @@ void UpdateCaptionLayer(HWND main) {
     }
     SIZE size{client.right, buttons.bottom + 1};
     PrepareTitleBridge(main, size.cy);
-    if (g_captionLayer && g_captionSize.cy == size.cy && g_captionPixel == pixel) {
+    bool zoomed = IsZoomed(main) != FALSE;
+    if (g_captionLayer && g_captionSize.cy == size.cy && g_captionPixel == pixel &&
+        g_captionZoomed == zoomed && g_masks.dpi == GetDpiForWindow(main)) {
         return;
     }
     ListSurface strip{};
@@ -705,6 +728,7 @@ void UpdateCaptionLayer(HWND main) {
         ComposeCaption(main, strip, iconArea, pixel);
         g_captionSize = size;
         g_captionPixel = pixel;
+        g_captionZoomed = zoomed;
     } catch (...) {
         Wh_Log(L"Caption layer update failed: %08X", winrt::to_hresult());
         RemoveCaptionLayer();
@@ -902,17 +926,26 @@ void ClearGrownArea(HWND main) {
     ReleaseDC_Original(main, dc);
 }
 
+// Maintain the index on layout, not once per chart on every frame. Under g_mutex.
+void SetPanePage(HWND bar, ScrollBarView& view, HWND page) {
+    if (view.panePage == page) return;
+    if (auto old = g_paneBars.find(view.panePage); old != g_paneBars.end()) {
+        old->second.erase(bar);
+        if (old->second.empty()) g_paneBars.erase(old);
+    }
+    view.panePage = page;
+    if (page) g_paneBars[page].insert(bar);
+}
+
 // Performance has two panes in one DirectUI window. A wide chart moves
 // behind the device list; its horizontal bar marks the actual viewport.
 // Use the same bounds for painting, reserving and clearing the chart.
 void ClipChartToPane(HWND chart, RECT& screen) {
     HWND page = GetParent(GetParent(chart));
-    for (const auto& entry : g_scrollBars) {
-        HWND bar = entry.first;
-        if (GetParent(GetParent(bar)) != page || !IsWindowVisible(bar) ||
-            !HasClass(bar, L"ScrollBar") || (GetWindowLongPtrW(bar, GWL_STYLE) & SBS_VERT)) {
-            continue;
-        }
+    auto bars = g_paneBars.find(page);
+    if (bars == g_paneBars.end()) return;
+    for (HWND bar : bars->second) {
+        if (!IsWindowVisible(bar) || GetParent(GetParent(bar)) != page) continue;
         RECT track;
         if (GetWindowRect(bar, &track) && screen.right > track.left && screen.left < track.right) {
             screen.left = std::max(screen.left, track.left);
@@ -925,7 +958,7 @@ void ClipChartToPane(HWND chart, RECT& screen) {
 
 // Child windows paint their own image (Details: list view inside the DirectUI page), so a parent's
 // image must not cover them.
-void ExcludeChildren(HDC dc, HWND list, HWND main) {
+void ExcludeChildren(HDC dc, HWND list, HWND main, std::vector<HWND>* movedCharts) {
     for (HWND child = GetWindow(list, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         if (!IsWindowVisible(child)) {
             continue;
@@ -936,6 +969,11 @@ void ExcludeChildren(HDC dc, HWND list, HWND main) {
             ClipChartToPane(chart, rc);
             if (IsRectEmpty(&rc)) {
                 continue;
+            }
+            if (movedCharts) {
+                for (; chart; chart = GetWindow(chart, GW_HWNDNEXT)) {
+                    if (HasClass(chart, L"CvChartWindow")) movedCharts->push_back(chart);
+                }
             }
         }
         MapWindowPoints(nullptr, main, (POINT*)&rc, 2);
@@ -966,10 +1004,10 @@ bool ClipToParents(HWND hwnd, HWND main, RECT& rect) {
     return true;
 }
 
-void PresentMovedCharts(HWND page);
+void PresentMovedCharts(const std::vector<HWND>& charts);
 
 // Copies the drawn part of a list image into the main window.
-void PresentNow(HWND hwnd, ListSurface& s, const RECT& rc) {
+void PresentNow(HWND hwnd, ListSurface& s, const RECT& rc, bool includeCharts = true) {
     // Hidden windows still draw: the Performance charts keep updating through GetDC on other pages.
     if (!IsWindowVisible(hwnd)) {
         return;
@@ -1001,27 +1039,26 @@ void PresentNow(HWND hwnd, ListSurface& s, const RECT& rc) {
         Wh_Log(L"GetDCEx failed: %u", GetLastError());
         return;
     }
-    ExcludeChildren(dc, hwnd, main);
+    std::vector<HWND> charts;
+    ExcludeChildren(dc, hwnd, main, includeCharts && HasClass(hwnd, L"DirectUIHWND") ? &charts : nullptr);
     BitBlt_Original(dc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top, s.dc,
                     dst.left - offset.x, dst.top - offset.y, SRCCOPY);
     ReleaseDC_Original(main, dc);
-    if (HasClass(hwnd, L"DirectUIHWND")) {
-        PresentMovedCharts(hwnd);
-    }
+    if (!charts.empty()) PresentMovedCharts(charts);
 }
 
 // DirectUI scrolls the chart containers without asking chartv to draw.
 // Fill the holes excluded above from the last completed chart images now,
 // rather than leaving slices of the old frame until the next data sample.
-void PresentMovedCharts(HWND page) {
-    for (auto& [chart, image] : g_surfaces) {
-        if (image.depth || !image.dc || GetParent(GetParent(chart)) != page ||
-            !HasClass(chart, L"CvChartWindow") || !IsWindowVisible(chart)) {
-            continue;
-        }
+void PresentMovedCharts(const std::vector<HWND>& charts) {
+    for (HWND chart : charts) {
+        auto it = g_surfaces.find(chart);
+        if (it == g_surfaces.end() || !IsWindowVisible(chart)) continue;
+        auto& image = it->second;
+        if (image.depth || !image.dc) continue;
         RECT client;
         if (GetClientRect(chart, &client) && client.right == image.width && client.bottom == image.height) {
-            PresentNow(chart, image, client);
+            PresentNow(chart, image, client, false);
         }
     }
 }
@@ -1095,8 +1132,7 @@ void FlushClears(HWND main) {
     }
 }
 
-void CALLBACK PresentPending(HWND main, UINT, UINT_PTR id, DWORD) {
-    KillTimer(main, id);
+void PresentPending(HWND main) {
     if (g_unloading) {
         return;
     }
@@ -1127,7 +1163,8 @@ void RefreshAll(HWND main) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     for (auto& [list, s] : g_surfaces) {
         if (s.depth == 0 && s.dc && IsWindow(list) && GetAncestor(list, GA_ROOT) == main) {
-            PresentNow(list, s, RECT{0, 0, s.width, s.height});
+            // This pass already visits every chart. Don't scan all surfaces again per page.
+            PresentNow(list, s, RECT{0, 0, s.width, s.height}, false);
         }
     }
     for (auto& [hwnd, view] : g_scrollBars) {
@@ -1177,8 +1214,11 @@ void RemoveSubclasses() {
     std::vector<HWND> windows;
     {
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
-        windows.assign(g_subclassed.begin(), g_subclassed.end());
-        g_subclassed.clear();
+        windows.reserve(g_trackedChildren.size() + g_mainWindows.size());
+        windows.insert(windows.end(), g_trackedChildren.begin(), g_trackedChildren.end());
+        windows.insert(windows.end(), g_mainWindows.begin(), g_mainWindows.end());
+        g_trackedChildren.clear();
+        g_mainWindows.clear();
     }
     for (HWND hwnd : windows) {
         if (IsWindow(hwnd)) {
@@ -1350,6 +1390,23 @@ LRESULT CALLBACK MainSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PT
     if (g_unloading && msg != WM_NCDESTROY) {
         return DefSubclassProc(hwnd, msg, wp, lp);  // Until the unsubclass message arrives.
     }
+    // KillTimer doesn't remove already queued messages. Keep DLL addresses
+    // out of WM_TIMER so queued ticks are harmless after unsubclassing.
+    if (msg == WM_TIMER && !lp) {
+        switch (wp) {
+            case kPresentTimer:
+                KillTimer(hwnd, wp);
+                PresentPending(hwnd);
+                return 0;
+            case xaml::kFindPageTimer:
+                KillTimer(hwnd, wp);
+                xaml::FindPageNow(hwnd);
+                return 0;
+            case xaml::kRestoreSizeTimer:
+                xaml::PutSizeBack();
+                return 0;
+        }
+    }
     if (msg == WM_TIMER && wp == kPaletteTimer) {
         KillTimer(hwnd, kPaletteTimer);
         // DirectUI can read the previous palette while XAML is processing
@@ -1436,7 +1493,8 @@ LRESULT CALLBACK MainSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PT
             RemoveWindowSubclass(hwnd, MainSubclass, kSubclassId);
             {
                 std::lock_guard<std::recursive_mutex> lock(g_mutex);
-                g_subclassed.erase(hwnd);
+                g_mainWindows.erase(hwnd);
+                g_pendingClears.erase(hwnd);
             }
             // The timers die with the window; a later main window starts with no state of this one.
             g_frameChangeDropped = false;
@@ -1455,8 +1513,9 @@ void SchedulePresent(HWND main) {
     if (g_unloading || !IsSubclassedMain(main)) {
         return;  // Only the unsubclass message kills the timer.
     }
-    if (!SetTimer(main, kPresentTimer, 0, PresentPending)) {
-        PresentPending(main, 0, 0, 0);  // A list on another thread: flushed now, not held back.
+    if (!SetTimer(main, kPresentTimer, 0, nullptr)) {
+        Wh_Log(L"Present timer failed: %u", GetLastError());
+        PresentPending(main);
     }
 }
 
@@ -1577,6 +1636,7 @@ void FreeWindowSurface(HWND hwnd) {
         g_surfaces.erase(it);
     }
     if (auto bars = g_scrollBars.find(hwnd); bars != g_scrollBars.end()) {
+        SetPanePage(hwnd, bars->second, nullptr);
         FreeSurface(bars->second.image);
         g_scrollBars.erase(bars);
     }
@@ -1716,7 +1776,7 @@ LRESULT CALLBACK TrackSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_P
             FreeWindowSurface(hwnd);  // Not mid-paint: WM_NCDESTROY does not come inside its own paint.
             {
                 std::lock_guard<std::recursive_mutex> lock(g_mutex);
-                g_subclassed.erase(hwnd);
+                g_trackedChildren.erase(hwnd);
             }
             break;
     }
@@ -1743,7 +1803,7 @@ void Track(HWND hwnd) {
         delete position;
         return;
     }
-    g_subclassed.insert(hwnd);
+    g_trackedChildren.insert(hwnd);
 }
 
 // ---- Scroll bars -------------------------------------------------------------------------------
@@ -1964,12 +2024,15 @@ void UpdateScrollBars(HWND hwnd) {
     BarPart parts[2];
     int count = ReadBars(hwnd, window, parts);
     // A ScrollBar control with nothing to scroll still covers its area, which only the mod draws.
-    if (!count && !IsScrollBarControl(hwnd)) {
+    bool control = IsScrollBarControl(hwnd);
+    if (!count && !control) {
         return;
     }
     {
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
         ScrollBarView& view = g_scrollBars[hwnd];
+        bool horizontal = control && !(GetWindowLongPtrW(hwnd, GWL_STYLE) & SBS_VERT);
+        SetPanePage(hwnd, view, horizontal ? GetParent(GetParent(hwnd)) : nullptr);
         std::copy(parts, parts + count, view.parts);
         view.count = count;
         view.laidOut = true;
@@ -2186,7 +2249,7 @@ struct TextOp {
     COLORREF color;
 };
 
-using TextOps = std::vector<std::shared_ptr<TextOp>>;
+using TextOps = std::vector<std::unique_ptr<TextOp>>;
 thread_local std::unordered_map<HDC, TextOps> t_text;
 
 // thread_local destructors do not run for a thread that outlives the mod: frees the buckets now.
@@ -2198,10 +2261,8 @@ void FreeThreadText() {
 thread_local int t_paintDepth = 0;
 thread_local HWND t_paintWindow;  // The outermost window being painted.
 
-bool DrawsGdiText(HWND hwnd) {
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    return g_gdiTextWindows.count(hwnd) != 0;
-}
+// The fallback decision changes only at the end of an outer paint, under g_mutex.
+thread_local bool t_gdiText;
 
 // Runs left at the end of a paint were never copied to the surface. Only runs inside the painted
 // rect count: list views draw whole rows into their buffer and copy just the updated cells, and runs
@@ -2223,17 +2284,12 @@ bool LostText(const RECT& painted) {
 // InvalidateRect of a window on this thread sends no message, so that is safe.
 void CountLostText(HWND hwnd, bool lost) {
     constexpr int kLostPaintsForGdi = 3;
-    {
-        std::lock_guard<std::recursive_mutex> lock(g_mutex);
-        if (!lost) {
-            g_lostPaints.erase(hwnd);
-            return;
-        }
-        if (++g_lostPaints[hwnd] < kLostPaintsForGdi || !g_gdiTextWindows.insert(hwnd).second) {
-            return;
-        }
+    if (!lost) {
         g_lostPaints.erase(hwnd);
+        return;
     }
+    if (++g_lostPaints[hwnd] < kLostPaintsForGdi || !g_gdiTextWindows.insert(hwnd).second) return;
+    g_lostPaints.erase(hwnd);
     WCHAR name[64] = L"";
     GetClassNameW(hwnd, name, ARRAYSIZE(name));
     Wh_Log(L"Text of %s did not reach its image; drawn by GDI", name);
@@ -2283,36 +2339,31 @@ struct GlyphLine {
 bool BuildGlyphLine(HDC dc, UINT options, LPCWSTR text, UINT count, const INT* dx, GlyphLine& line) {
     line.glyphs.resize(count);
     if (options & ETO_GLYPH_INDEX) {
-        for (UINT i = 0; i < count; i++) {
-            line.glyphs[i] = text[i];
-        }
+        std::copy_n(text, count, line.glyphs.begin());
     } else {
-        std::vector<WORD> indices(count);
-        if (GetGlyphIndicesW(dc, text, count, indices.data(), GGI_MARK_NONEXISTING_GLYPHS) == GDI_ERROR) {
-            return false;
-        }
-        for (UINT i = 0; i < count; i++) {
-            if (indices[i] == 0xFFFF) {
-                return false;  // Needs font fallback, which GDI does and a single face cannot.
-            }
-            line.glyphs[i] = indices[i];
+        if (GetGlyphIndicesW(dc, text, count, line.glyphs.data(), GGI_MARK_NONEXISTING_GLYPHS) == GDI_ERROR ||
+            std::find(line.glyphs.begin(), line.glyphs.end(), 0xFFFF) != line.glyphs.end()) {
+            return false;  // A missing glyph needs GDI font fallback.
         }
     }
-    std::vector<INT> widths(count);
-    if (dx) {
-        int step = (options & ETO_PDY) ? 2 : 1;
-        for (UINT i = 0; i < count; i++) {
-            if (step == 2 && dx[i * 2 + 1] != 0) {
-                return false;  // Vertical offsets.
-            }
-            widths[i] = dx[i * step];
+    // Most cells already supply advances. Only GDI measurement needs scratch storage.
+    INT local[64];
+    std::vector<INT> longer;
+    bool paired = dx && (options & ETO_PDY);
+    if (!dx) {
+        INT* widths = local;
+        if (count > ARRAYSIZE(local)) {
+            longer.resize(count);
+            widths = longer.data();
         }
-    } else if (!GetCharWidthI(dc, 0, count, line.glyphs.data(), widths.data())) {
-        return false;
+        if (!GetCharWidthI(dc, 0, count, line.glyphs.data(), widths)) return false;
+        dx = widths;
     }
-    line.advances.assign(widths.begin(), widths.end());
-    for (INT w : widths) {
-        line.width += w;
+    line.advances.reserve(count);
+    for (UINT i = 0; i < count; ++i, dx += paired ? 2 : 1) {
+        if (paired && dx[1] != 0) return false;  // Vertical offsets.
+        line.advances.push_back(FLOAT(*dx));
+        line.width += *dx;
     }
     return true;
 }
@@ -2351,7 +2402,7 @@ IDWriteFontFace* WithWeight(IDWriteFontFace* face, FLOAT weight) {
 
 // Keyed by the logical font, not the HFONT: handles are deleted and reused, logical fonts are few.
 // Guarded by g_mutex; released in Wh_ModUninit.
-std::unordered_map<std::wstring, std::shared_ptr<IDWriteFontFace>> g_faces;
+[[clang::no_destroy]] std::unordered_map<std::wstring, std::shared_ptr<IDWriteFontFace>> g_faces;
 
 const std::shared_ptr<IDWriteFontFace>* LookUpFontFace(HDC dc, const LOGFONTW& logFont);
 
@@ -2400,7 +2451,7 @@ const std::shared_ptr<IDWriteFontFace>* LookUpFontFace(HDC dc, const LOGFONTW& l
 }
 
 // Captures one ExtTextOutW call as a glyph run. `box` receives the text cell, for opaque backgrounds.
-std::shared_ptr<TextOp> RenderText(HDC dc, int x, int y, UINT options, const RECT* rect, LPCWSTR text,
+std::unique_ptr<TextOp> RenderText(HDC dc, int x, int y, UINT options, const RECT* rect, LPCWSTR text,
                                    UINT count, const INT* dx, RECT* box) {
     UINT align = GetTextAlign(dc);
     if ((options & ETO_RTLREADING) || !HasPlainMapping(dc)) {
@@ -2431,7 +2482,7 @@ std::shared_ptr<TextOp> RenderText(HDC dc, int x, int y, UINT options, const REC
     POINT origin{x, baseline};
     LPtoDP(dc, &origin, 1);
 
-    auto op = std::make_shared<TextOp>();
+    auto op = std::make_unique<TextOp>();
     op->face = std::move(face);
     op->emSize = FLOAT(tm.tmHeight - tm.tmInternalLeading);
     op->glyphs = std::move(line.glyphs);
@@ -2536,7 +2587,7 @@ BOOL WINAPI ExtTextOutW_Hook(HDC dc, int x, int y, UINT options, const RECT* rec
     if (t_paintDepth == 0 || !text || count == 0 || !g_dwrite || CalledFromUxTheme()) {
         return ExtTextOutW_Original(dc, x, y, options, rect, text, count, dx);
     }
-    if (DrawsGdiText(t_paintWindow)) {
+    if (t_gdiText) {
         return GreyscaleTextOut(dc, x, y, options, rect, text, count, dx);
     }
     RECT box;
@@ -2560,36 +2611,39 @@ RECT DeviceRect(HDC dc, int x, int y, int cx, int cy) {
 }
 
 // Moves the masks inside the copied source rect to the destination DC.
-void TransferText(HDC src, RECT from, HDC dst, RECT to) {
+void TransferText(HDC src, int sx, int sy, HDC dst, int x, int y, int cx, int cy) {
+    if (!t_paintDepth || t_compositing || !src || src == dst || t_text.empty()) return;
     auto it = t_text.find(src);
-    if (it == t_text.end()) {
+    if (it == t_text.end() || it->second.empty()) {
         return;
     }
+    RECT from = DeviceRect(src, sx, sy, cx, cy);
+    RECT to = DeviceRect(dst, x, y, cx, cy);
     int ox = to.left - from.left, oy = to.top - from.top;
     TextOps& ops = it->second;
     TextOps& out = t_text[dst];
-    for (auto op = ops.begin(); op != ops.end();) {
+    // Compact once, preserving draw order in both DCs without copying glyph arrays.
+    size_t kept = 0;
+    for (auto& op : ops) {
         RECT overlap;
-        if (!IntersectRect(&overlap, &(*op)->bounds, &from)) {
-            ++op;
+        if (!IntersectRect(&overlap, &op->bounds, &from)) {
+            if (&ops[kept] != &op) ops[kept] = std::move(op);
+            ++kept;
             continue;
         }
-        auto moved = std::make_shared<TextOp>(**op);
-        moved->origin.x += ox;
-        moved->origin.y += oy;
-        OffsetRect(&moved->bounds, ox, oy);
-        OffsetRect(&moved->clip, ox, oy);
-        IntersectRect(&moved->clip, &moved->clip, &to);
-        out.push_back(std::move(moved));
-        op = ops.erase(op);
+        op->origin.x += ox;
+        op->origin.y += oy;
+        OffsetRect(&op->bounds, ox, oy);
+        OffsetRect(&op->clip, ox, oy);
+        IntersectRect(&op->clip, &op->clip, &to);
+        out.push_back(std::move(op));
     }
+    ops.resize(kept);
 }
 
 BOOL WINAPI BitBlt_Hook(HDC dst, int x, int y, int cx, int cy, HDC src, int sx, int sy, DWORD rop) {
     BOOL ok = BitBlt_Original(dst, x, y, cx, cy, src, sx, sy, rop);
-    if (ok && t_paintDepth > 0 && !t_compositing && src && src != dst) {
-        TransferText(src, DeviceRect(src, sx, sy, cx, cy), dst, DeviceRect(dst, x, y, cx, cy));
-    }
+    if (ok) TransferText(src, sx, sy, dst, x, y, cx, cy);
     return ok;
 }
 
@@ -2603,9 +2657,7 @@ using GdiTransparentBlt_t = decltype(&GdiTransparentBlt);
 GdiTransparentBlt_t GdiTransparentBlt_Original;
 
 void TransferScaled(HDC dst, int x, int y, int cx, int cy, HDC src, int sx, int sy, int scx, int scy) {
-    if (t_paintDepth > 0 && !t_compositing && src && src != dst && cx == scx && cy == scy) {
-        TransferText(src, DeviceRect(src, sx, sy, scx, scy), dst, DeviceRect(dst, x, y, cx, cy));
-    }
+    if (cx == scx && cy == scy) TransferText(src, sx, sy, dst, x, y, cx, cy);
 }
 
 BOOL WINAPI StretchBlt_Hook(HDC dst, int x, int y, int cx, int cy, HDC src, int sx, int sy, int scx, int scy,
@@ -2653,7 +2705,7 @@ void ReleaseTextTarget() {
 void ReleaseText() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     ReleaseTextTarget();
-    g_faces.clear();
+    decltype(g_faces)().swap(g_faces);  // Release faces and buckets before DLL unload.
     if (g_gdiInterop) g_gdiInterop->Release();
     if (g_dwrite) g_dwrite->Release();
     if (g_d2d) g_d2d->Release();
@@ -2694,6 +2746,7 @@ void CompositeText(ListSurface& s, const RECT& rc, TextOps& ops) {
         return;
     }
     target->BeginDraw();
+    std::optional<COLORREF> lastColor;
     for (auto& op : ops) {
         RECT clip;
         if (!IntersectRect(&clip, &op->clip, &rc)) {
@@ -2703,8 +2756,11 @@ void CompositeText(ListSurface& s, const RECT& rc, TextOps& ops) {
         target->PushAxisAlignedClip(D2D1::RectF(FLOAT(clip.left), FLOAT(clip.top), FLOAT(clip.right),
                                                 FLOAT(clip.bottom)),
                                     D2D1_ANTIALIAS_MODE_ALIASED);
-        brush->SetColor(D2D1::ColorF(GetRValue(op->color) / 255.0f, GetGValue(op->color) / 255.0f,
-                                     GetBValue(op->color) / 255.0f));
+        if (lastColor != op->color) {
+            brush->SetColor(D2D1::ColorF(GetRValue(op->color) / 255.0f, GetGValue(op->color) / 255.0f,
+                                         GetBValue(op->color) / 255.0f));
+            lastColor = op->color;
+        }
         DWRITE_GLYPH_RUN run{op->face.get(), op->emSize, UINT32(op->glyphs.size()), op->glyphs.data(),
                              op->advances.data(), nullptr, FALSE, 0};
         target->DrawGlyphRun(D2D1::Point2F(FLOAT(op->origin.x - rc.left), FLOAT(op->origin.y - rc.top)), &run,
@@ -2749,6 +2805,7 @@ HDC BeginRedirect(HWND hwnd, HDC realDc) {
     if (t_paintDepth++ == 0) {
         t_text.clear();
         t_paintWindow = hwnd;
+        t_gdiText = g_gdiTextWindows.contains(hwnd);
     }
     s.wholeDirty = false;
     return s.dc;
@@ -2807,7 +2864,9 @@ HDC EndRedirect(HWND hwnd, HDC dc, RECT rc, bool* redirected) {
         DWORD oldBackground = s.background;
         int oldTint = s.tint;
         RebuildAlpha(hwnd, s, rc);
-        CompositeText(s, rc, t_text[s.dc]);
+        if (auto text = t_text.find(s.dc); text != t_text.end()) {
+            CompositeText(s, rc, text->second);
+        }
         Present(hwnd, s, rc);
         if (!hadBackground || s.background != oldBackground || s.tint != oldTint) {
             RedrawScrollBarsOf(hwnd);  // Drawn on this background and tint.
@@ -2929,7 +2988,7 @@ BOOL WINAPI SetWindowPos_Hook(HWND hwnd, HWND after, int x, int y, int cx, int c
     constexpr UINT kPureFrameChange = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
     if (!g_unloading && (flags & SWP_FRAMECHANGED) && (flags & kPureFrameChange) == kPureFrameChange &&
         !(flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) && int(g_refreshUntil - GetTickCount()) > 0 &&
-        IsMainWindow(hwnd) && IsSubclassedMain(hwnd) && IsOwnThread(hwnd)) {
+        IsSubclassedMain(hwnd) && IsOwnThread(hwnd)) {
         if (!g_frameChangeDropped) {
             g_frameChangeDropped = true;
             ApplyDroppedFrameChange(hwnd);  // Schedules it for the end of the refresh.
@@ -3080,7 +3139,7 @@ bool SubclassMain(HWND hwnd) {
         Wh_Log(L"Main window subclass failed");
         return false;
     }
-    g_subclassed.insert(hwnd);
+    g_mainWindows.insert(hwnd);
     return true;
 }
 
@@ -3088,8 +3147,8 @@ bool SubclassMain(HWND hwnd) {
 // on a thread whose main window is subclassed: otherwise they could outlive the module.
 bool MainSubclassedOnThisThread() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    for (HWND hwnd : g_subclassed) {
-        if (IsMainWindow(hwnd) && GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId()) {
+    for (HWND hwnd : g_mainWindows) {
+        if (IsOwnThread(hwnd)) {
             return true;
         }
     }
@@ -3192,7 +3251,8 @@ struct ClearedBrush {
 };
 // Strong XAML references: released on the UI thread by Restore(), never by the automatic destructor
 // at process exit.
-[[clang::no_destroy]] std::optional<std::vector<ClearedBackground>> g_backgrounds{std::in_place};
+using Backgrounds = std::unordered_map<uintptr_t, ClearedBackground>;
+[[clang::no_destroy]] std::optional<Backgrounds> g_backgrounds{std::in_place};
 std::vector<ClearedBrush> g_brushes;
 bool g_brushCleared = false;
 
@@ -3204,18 +3264,20 @@ wux::DependencyProperty BackgroundProperty(const wux::DependencyObject& element)
 }
 
 void ClearBackground(const wux::DependencyObject& element) {
-    auto property = BackgroundProperty(element);
-    if (!property || !g_backgrounds) {
+    if (!g_backgrounds) return;
+    // COM identity is only a lookup key. Check the weak reference before
+    // reusing an entry, since a destroyed element's address can be recycled.
+    auto identity = element.as<IUnknown>();
+    auto key = reinterpret_cast<uintptr_t>(identity.get());
+    auto it = g_backgrounds->find(key);
+    if (it != g_backgrounds->end() && it->second.element.get() == element) {
+        element.SetValue(it->second.property, nullptr);
         return;
     }
-    std::erase_if(*g_backgrounds, [](const ClearedBackground& c) { return !c.element.get(); });
-    for (auto& cleared : *g_backgrounds) {
-        if (cleared.element.get() == element) {
-            element.SetValue(property, nullptr);  // A page loaded again: keep the first original.
-            return;
-        }
-    }
-    g_backgrounds->push_back({winrt::make_weak(element), property, element.ReadLocalValue(property)});
+    auto property = BackgroundProperty(element);
+    if (!property) return;
+    g_backgrounds->insert_or_assign(key, ClearedBackground{winrt::make_weak(element), property,
+                                                          element.ReadLocalValue(property)});
     element.SetValue(property, nullptr);
 }
 
@@ -3304,6 +3366,8 @@ void OnPageLoaded(const winrt::Windows::Foundation::IInspectable& page) {
         if (!element || !IsPageClass(ClassOf(element))) {
             return;
         }
+        if (!g_backgrounds) return;
+        std::erase_if(*g_backgrounds, [](const auto& entry) { return !entry.second.element.get(); });
         ClearBelow(element, 0);
         ClearShellAbove(element);
     } catch (...) {
@@ -3335,6 +3399,7 @@ void ProcessWhenLoaded(const winrt::Windows::Foundation::IInspectable& content) 
         OnPageLoaded(page);
         return;
     }
+    std::erase_if(g_pendingLoads, [](const PendingLoad& p) { return !p.page.get(); });
     for (auto& pending : g_pendingLoads) {
         if (pending.page.get() == page) {
             return;
@@ -3359,6 +3424,7 @@ void ProcessWhenLoaded(const winrt::Windows::Foundation::IInspectable& content) 
 }
 
 void WatchFrame(const wux::Controls::Frame& frame) {
+    std::erase_if(g_frames, [](const WatchedFrame& f) { return !f.frame.get(); });
     for (auto& watched : g_frames) {
         if (watched.frame.get() == frame) {
             return;
@@ -3402,20 +3468,17 @@ void** WINAPI ContentFrame_Hook(void* self, void** result) {
 // ContentFrame() is not called again until the next one. The pages' MeasureOverride is (two folded
 // templates cover all of them), so the Frame is found as the ancestor of the page measured. UI thread.
 bool g_findFrame = false;
-constexpr UINT_PTR kFindPageTimer = 0x7469;
-constexpr UINT_PTR kRestoreSizeTimer = 0x746A;
 constexpr UINT kFindPageTimeout = 250;
 HWND g_resizedMain;
 RECT g_resizedFrom;
-void CALLBACK PutSizeBackNow(HWND, UINT, UINT_PTR, DWORD);
 
 void FindFrameAbove(wux::DependencyObject element) {
     for (; element; element = wux::Media::VisualTreeHelper::GetParent(element)) {
         if (auto frame = element.try_as<wux::Controls::Frame>()) {
             g_findFrame = false;
             WatchFrame(frame);
-            if (g_resizedMain) {
-                SetTimer(g_resizedMain, kRestoreSizeTimer, 0, PutSizeBackNow);  // Not inside layout.
+            if (g_resizedMain && !SetTimer(g_resizedMain, kRestoreSizeTimer, 0, nullptr)) {
+                Wh_Log(L"Early size restore timer failed: %u", GetLastError());
             }
             return;
         }
@@ -3482,12 +3545,15 @@ void PutSizeBack() {
     }
     KillTimer(main, kRestoreSizeTimer);
     g_findFrame = false;
-    SetWindowPos(main, nullptr, 0, 0, g_resizedFrom.right - g_resizedFrom.left,
-                 g_resizedFrom.bottom - g_resizedFrom.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
-void CALLBACK PutSizeBackNow(HWND, UINT, UINT_PTR, DWORD) {
-    PutSizeBack();
+    if (!SetWindowPos(main, nullptr, 0, 0, g_resizedFrom.right - g_resizedFrom.left,
+                      g_resizedFrom.bottom - g_resizedFrom.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) {
+        Wh_Log(L"Restoring window size after page detection failed: %u", GetLastError());
+        return;
+    }
+    // The page probe resizes DirectUI after the initial font layout. Its periodic
+    // updates can skip the start of the header indefinitely. Queue one full paint
+    // of the visible hosts at the final size, outside the XAML layout callback.
+    if (!g_unloading) RedrawEverything(main, false);
 }
 
 // Snapped: a programmatic resize may drop the snap state. user32 export, not in the SDK headers.
@@ -3498,15 +3564,14 @@ bool IsSnapped(HWND hwnd) {
     return isWindowArranged && isWindowArranged(hwnd);
 }
 
-void CALLBACK FindPageNow(HWND main, UINT, UINT_PTR id, DWORD) {
-    KillTimer(main, id);
+void FindPageNow(HWND main) {
     if (g_unloading || IsIconic(main) || IsZoomed(main) || IsSnapped(main) || g_resizedMain) {
         return;  // The header turns transparent at the next page switch.
     }
-    if (!SetTimer(main, kRestoreSizeTimer, kFindPageTimeout, PutSizeBackNow)) {
+    if (!GetWindowRect(main, &g_resizedFrom) || !SetTimer(main, kRestoreSizeTimer, kFindPageTimeout, nullptr)) {
+        Wh_Log(L"Preparing page detection failed: %u", GetLastError());
         return;  // Nothing would put the size back.
     }
-    GetWindowRect(main, &g_resizedFrom);
     g_resizedMain = main;
     g_findFrame = true;
     // Wider, not taller: the pages sit in a ScrollViewer, unbounded vertically.
@@ -3520,8 +3585,8 @@ void StopFindingPage(HWND main) {
 }
 
 void FindCurrentPage(HWND main) {
-    if (MeasureProcesses_Original && MeasurePerformance_Original) {
-        SetTimer(main, kFindPageTimer, 0, FindPageNow);
+    if (MeasureProcesses_Original && MeasurePerformance_Original && !SetTimer(main, kFindPageTimer, 0, nullptr)) {
+        Wh_Log(L"Page detection timer failed: %u", GetLastError());
     }
 }
 
@@ -3537,7 +3602,7 @@ void Restore() {
         return;  // Already restored.
     }
     // Item by item: one disconnected element must not leave the rest transparent.
-    for (auto& cleared : *g_backgrounds) {
+    for (auto& [key, cleared] : *g_backgrounds) {
         try {
             if (auto element = cleared.element.get()) {
                 if (cleared.value == wux::DependencyProperty::UnsetValue()) {
@@ -3668,6 +3733,7 @@ void FreeAllSurfaces() {
         FreeSurface(view.image);
     }
     g_scrollBars.clear();
+    g_paneBars.clear();
     g_pendingClears.clear();
 }
 
@@ -3679,19 +3745,15 @@ void LoadSettings() {
 
 // The lists are repainted with the new tint and row font.
 // Engine thread: the windows are only invalidated, their own threads repaint them.
-void ApplySettings() {
+void ApplySettings(bool fontChanged) {
     std::vector<HWND> mains;
     {
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
-        for (HWND hwnd : g_subclassed) {
-            if (IsMainWindow(hwnd)) {
-                mains.push_back(hwnd);
-            }
-        }
+        mains.assign(g_mainWindows.begin(), g_mainWindows.end());
     }
     for (HWND main : mains) {
         RedrawEverything(main, false);
-        if (!PostMessageW(main, kRelayoutMessage, 0, 0)) {  // The row font may have changed.
+        if (fontChanged && !PostMessageW(main, kRelayoutMessage, 0, 0)) {
             Wh_Log(L"Relayout post failed: %u", GetLastError());
         }
     }
@@ -3754,8 +3816,9 @@ void Wh_ModAfterInit() {
 }
 
 void Wh_ModSettingsChanged() {
+    bool oldFont = g_rowFont;
     LoadSettings();
-    ApplySettings();
+    ApplySettings(oldFont != g_rowFont);
 }
 
 void Wh_ModBeforeUninit() {
