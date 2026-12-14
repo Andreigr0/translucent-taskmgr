@@ -639,26 +639,31 @@ void ComposeCaption(HWND main, ListSurface& strip, int iconArea, DWORD pixel) {
     g_captionLayer.Root(root);
 }
 
+HWND FindTitleBridge(HWND main, int height, RECT& r) {
+    HWND bridge = nullptr;
+    while ((bridge = FindWindowExW(main, bridge, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr))) {
+        if (!IsWindowVisible(bridge) || !GetWindowRect(bridge, &r)) continue;
+        MapWindowPoints(nullptr, main, reinterpret_cast<POINT*>(&r), 2);
+        if (r.top < 0 || r.top >= height || r.bottom <= r.top || r.right <= r.left) continue;
+        return bridge;
+    }
+    return nullptr;
+}
+
 // Without WS_EX_TRANSPARENT the search/title island clips the bottom composition
 // visual even where its XAML is clear. Leave the input windows above it alone.
 void PrepareTitleBridge(HWND main, int height) {
     if (g_transparentBridge && GetParent(g_transparentBridge) == main) return;
-    HWND bridge = nullptr;
-    while ((bridge = FindWindowExW(main, bridge, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr))) {
-        RECT r{};
-        if (!IsWindowVisible(bridge) || !GetWindowRect(bridge, &r)) continue;
-        MapWindowPoints(nullptr, main, reinterpret_cast<POINT*>(&r), 2);
-        if (r.top < 0 || r.top >= height || r.bottom <= r.top || r.right <= r.left) continue;
-        auto style = GetWindowLongPtrW(bridge, GWL_EXSTYLE);
-        if (!(style & WS_EX_TRANSPARENT)) {
-            SetLastError(0);
-            if (SetWindowLongPtrW(bridge, GWL_EXSTYLE, style | WS_EX_TRANSPARENT) || !GetLastError()) {
-                g_transparentBridge = bridge;
-            } else {
-                Wh_Log(L"Title bridge transparency failed: %u", GetLastError());
-            }
-        }
-        return;
+    RECT r{};
+    HWND bridge = FindTitleBridge(main, height, r);
+    if (!bridge) return;
+    auto style = GetWindowLongPtrW(bridge, GWL_EXSTYLE);
+    if (style & WS_EX_TRANSPARENT) return;
+    SetLastError(0);
+    if (SetWindowLongPtrW(bridge, GWL_EXSTYLE, style | WS_EX_TRANSPARENT) || !GetLastError()) {
+        g_transparentBridge = bridge;
+    } else {
+        Wh_Log(L"Title bridge transparency failed: %u", GetLastError());
     }
 }
 
@@ -856,7 +861,21 @@ void ClearWholeMain(HWND main) {
     ReleaseDC_Original(main, dc);
 }
 
-// While the frame is dragged: fills only what lies outside the area already cleared.
+// Dragging the top edge up also exposes pixels under the search/title island.
+// The composition layer ends at the caption buttons, short of the island's bottom.
+void RepairTitleBand(HWND main, HDC dc) {
+    RECT buttons{}, title{};
+    if (!g_tintAlpha || FAILED(DwmGetWindowAttribute(main, DWMWA_CAPTION_BUTTON_BOUNDS, &buttons, sizeof(buttons))) ||
+        buttons.bottom <= 0 || !FindTitleBridge(main, buttons.bottom + 1, title)) {
+        return;
+    }
+    title.top = buttons.bottom + 1;
+    if (title.bottom > title.top) {
+        FillClear(dc, title);
+    }
+}
+
+// While the frame is dragged, avoid clearing the entire client area on every paint.
 void ClearGrownArea(HWND main) {
     RECT client;
     if (!GetClientRect(main, &client)) {
@@ -872,6 +891,7 @@ void ClearGrownArea(HWND main) {
         Wh_Log(L"ClearGrownArea: GetDCEx failed: %u", GetLastError());
         return;
     }
+    if (client.bottom > old.cy) RepairTitleBand(main, dc);
     if (client.right > old.cx) {
         ClearMain(main, dc, {old.cx, 0, client.right, client.bottom});
     }
