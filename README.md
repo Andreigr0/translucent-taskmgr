@@ -26,7 +26,7 @@ becomes transparent after the next page switch. Disabling the mod puts Task Mana
 
 Settings:
 - **Background opacity, %**: how much of the theme colour covers the acrylic, for the whole window (lists,
-  charts, navigation, header, title bar), 0 (none) to 100 (opaque). Text and icons stay opaque. Applied at once.
+  charts, navigation, header, title bar), 0 (none) to 100 (opaque), default 20. Text and icons stay opaque. Applied at once.
 - **XAML row font** (on by default): uses Segoe UI Variable for rows in Processes, Details and Services.
   Changing the setting immediately remeasures names for the new font.
 

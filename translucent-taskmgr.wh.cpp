@@ -40,8 +40,8 @@ How it works:
 - Text normally uses DirectWrite: ExtTextOutW calls are captured as glyph runs (same glyphs and GDI
   positions) and drawn with Direct2D as XAML does, after the alpha is rebuilt. By default the GDI text
   Task Manager draws in Segoe UI 15 px (the rows of Processes, Details and Services) uses Segoe UI
-  Variable 17 px, weight 500 (a setting, swapped where the font is selected, so it changes at once). If captured text keeps failing to reach the page, the
-  affected control falls back to greyscale GDI text.
+  Variable 17 px, weight 500. This is a setting; the font is swapped where Task Manager selects it,
+  so a change applies at once. If captured text keeps failing to reach the page, the affected control falls back to greyscale GDI text.
 - Shift+mouse wheel scrolls the lists horizontally.
 - A click on a DirectUI list (Processes, Users, ...) keeps its scroll position: DirectUI nudges it
   by a pixel or two on selection, which shows as the rows jittering.
@@ -602,7 +602,8 @@ void RestoreTitleBridge(HWND main) {
     HWND bridge = std::exchange(g_transparentBridge, nullptr);
     if (bridge && GetParent(bridge) == main && HasClass(bridge, kTitleBridgeClass)) {
         auto style = GetWindowLongPtrW(bridge, GWL_EXSTYLE);
-        if (!SetWindowLongPtrW(bridge, GWL_EXSTYLE, style & ~WS_EX_TRANSPARENT)) {
+        SetLastError(0);
+        if (!SetWindowLongPtrW(bridge, GWL_EXSTYLE, style & ~WS_EX_TRANSPARENT) && GetLastError()) {
             Wh_Log(L"Restoring title bridge failed: %u", GetLastError());
         }
     }
@@ -3048,6 +3049,7 @@ bool IsMainWindow(HWND hwnd) {
 std::mutex g_rowFontLock;
 std::unordered_map<HGDIOBJ, HFONT> g_rowFonts;
 std::unordered_map<HGDIOBJ, HGDIOBJ> g_originalFonts;
+std::vector<HFONT> g_selectedRowFonts;  // Replacements whose original was deleted while selected.
 
 HFONT RowFontFor(HGDIOBJ object) {
     LOGFONTW font{};
@@ -3084,7 +3086,7 @@ BOOL WINAPI DeleteObject_Hook(HGDIOBJ object) {
             g_originalFonts.erase(row);
             g_rowFonts.erase(it);
             if (row && !DeleteObject_Original(row)) {
-                Wh_Log(L"Could not release replacement font");
+                g_selectedRowFonts.push_back(row);  // Still selected in a DC; retried on unload.
             }
         }
     }
@@ -3100,6 +3102,10 @@ void DeleteRowFonts() {
             Wh_Log(L"Row font still selected, left to Task Manager");
         }
     }
+    for (HFONT font : g_selectedRowFonts) {
+        if (!DeleteObject(font)) Wh_Log(L"Row font still selected, left to Task Manager");
+    }
+    g_selectedRowFonts.clear();
     g_rowFonts.clear();
     g_originalFonts.clear();
 }
@@ -3253,7 +3259,7 @@ struct ClearedBrush {
 // at process exit.
 using Backgrounds = std::unordered_map<uintptr_t, ClearedBackground>;
 [[clang::no_destroy]] std::optional<Backgrounds> g_backgrounds{std::in_place};
-std::vector<ClearedBrush> g_brushes;
+[[clang::no_destroy]] std::vector<ClearedBrush> g_brushes;  // Released by Restore().
 bool g_brushCleared = false;
 
 wux::DependencyProperty BackgroundProperty(const wux::DependencyObject& element) {
@@ -3382,13 +3388,13 @@ struct WatchedFrame {
     winrt::weak_ref<wux::Controls::Frame> frame;
     winrt::event_token navigated;
 };
-std::vector<WatchedFrame> g_frames;  // UI thread only.
+[[clang::no_destroy]] std::vector<WatchedFrame> g_frames;  // UI thread only.
 
 struct PendingLoad {
     winrt::weak_ref<wux::FrameworkElement> page;
     winrt::event_token loaded;
 };
-std::vector<PendingLoad> g_pendingLoads;  // UI thread only; revoked on unload if still pending.
+[[clang::no_destroy]] std::vector<PendingLoad> g_pendingLoads;  // UI thread only; revoked on unload if still pending.
 
 void ProcessWhenLoaded(const winrt::Windows::Foundation::IInspectable& content) {
     auto page = content.try_as<wux::FrameworkElement>();
@@ -3719,16 +3725,24 @@ void SetUpRunningTaskManager() {
         Wh_Log(L"Set-up hook failed: %u", GetLastError());
         return;
     }
+    // Set-up must finish on the UI thread before hooks may run there, and unload must likewise
+    // wait for the undo: a timeout would leave subclass procedures pointing into a freed DLL.
     SendMessageW(main, kSetUpMessage, 0, 0);
     UnhookWindowsHookEx(hook);
 }
 
 void FreeAllSurfaces() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    for (auto& [hwnd, s] : g_surfaces) {
-        FreeSurface(s);
-    }
-    g_surfaces.clear();
+    // A paint still redirected into a surface keeps using its DC; leave that one rather than
+    // free it under the painting thread.
+    std::erase_if(g_surfaces, [](auto& entry) {
+        if (entry.second.depth) {
+            Wh_Log(L"Surface still painting at unload, left allocated");
+            return false;
+        }
+        FreeSurface(entry.second);
+        return true;
+    });
     for (auto& [hwnd, view] : g_scrollBars) {
         FreeSurface(view.image);
     }
