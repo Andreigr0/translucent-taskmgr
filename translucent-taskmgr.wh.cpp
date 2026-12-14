@@ -41,7 +41,8 @@ How it works:
   positions) and drawn with Direct2D as XAML does, after the alpha is rebuilt. By default the GDI text
   Task Manager draws in Segoe UI 15 px (the rows of Processes, Details and Services) uses Segoe UI
   Variable 17 px, weight 500. This is a setting; the font is swapped where Task Manager selects it,
-  so a change applies at once. If captured text keeps failing to reach the page, the affected control falls back to greyscale GDI text.
+  so a change applies at once. If captured text keeps failing to reach the page, the affected
+  control falls back to greyscale GDI text.
 - Shift+mouse wheel scrolls the lists horizontally.
 - A click on a DirectUI list (Processes, Users, ...) keeps its scroll position: DirectUI nudges it
   by a pixel or two on selection, which shows as the rows jittering.
