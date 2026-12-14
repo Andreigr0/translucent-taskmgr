@@ -19,10 +19,18 @@ Requires Windows 11 22H2 or later. Transparency effects must be on (Settings > P
 Like every acrylic window, it turns opaque while inactive.
 
 If the mod is enabled while Task Manager is open and minimized, maximized or snapped, the header of the page shown
-becomes transparent after the next page switch. Disabling the mod puts Task Manager back as it was, except the row font, which stays
-until Task Manager is restarted; until then the page backgrounds also no longer follow theme changes.
+becomes transparent after the next page switch. Disabling the mod puts Task Manager back as it was, except:
+- until Task Manager is restarted, the page backgrounds no longer follow theme changes;
+- list views given the system colours in place of "default" after a live theme switch keep them until Task
+  Manager sets their colours again.
 
-Settings: the opacity of the tint behind the lists, and whether the rows use the XAML font (Segoe UI Variable).
+Settings:
+- **Background opacity, %**: how much of the theme colour covers the acrylic, for the whole window (lists,
+  charts, navigation, header, title bar), 0 (none) to 100 (opaque). Text and icons stay opaque. Applied at once.
+- **XAML row font** (on by default): uses Segoe UI Variable for rows in Processes, Details and Services.
+  Changing the setting immediately remeasures names for the new font.
+
+Shift+mouse wheel scrolls the lists horizontally.
 
 Do not combine it with other mods that restyle Task Manager, such as
 [translucent-windows](https://windhawk.net/mods/translucent-windows) (it sets the backdrop and frame of the same
@@ -35,8 +43,11 @@ window) or [task-manager-modernizer](https://windhawk.net/mods/task-manager-mode
   window inside it (DirectUI grids, list views, Performance charts) is painted into a 32-bit buffer instead,
   its alpha is rebuilt (list background becomes a translucent tint), and it is copied into the main window,
   whose extended DWM frame keeps per-pixel alpha.
-- Text is not drawn by GDI: `ExtTextOutW` calls are captured as glyph runs and drawn with Direct2D, as XAML
-  does, after the alpha is rebuilt.
+- Scroll bars follow the style of Settings. Windows still handles scrolling, dragging and keyboard input.
+- A click on a DirectUI list keeps its scroll position: DirectUI nudges it by a pixel or two on selection,
+  which shows as the rows jittering.
+- `ExtTextOutW` calls are captured as glyph runs and drawn with Direct2D after the alpha is rebuilt.
+  If captured text keeps failing to reach the page, the affected control falls back to greyscale GDI text.
 - The XAML parts (page backgrounds, header strip, Settings) are made transparent when a page of the content
   `Frame` is loaded (found through `NavigationControl::ContentFrame` in Task Manager's symbols).
 - The main window's client area is cleared by the mod itself, so screen capture does not show Task Manager's
