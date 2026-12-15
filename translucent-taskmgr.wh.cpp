@@ -418,9 +418,10 @@ void RebuildAlpha(HWND hwnd, ListSurface& s, const RECT& rc) {
         tablesTint = tint;
     }
     const AlphaTables& t = tables;
-    // On the Performance page, selection and hover fills differ from a neutral page by a few levels (F6 on white). Unblended
-    // like text they would all but vanish; shown as a dimmed (or, on a dark page, lit) backdrop they
-    // read like the navigation's selection. Only runs qualify: anti-aliased glyph fringes don't.
+    // On the Performance page, selection and hover fills differ from a neutral page by a few
+    // levels (F6 on white). Unblended like text they would all but vanish; shown as a dimmed
+    // (or, on a dark page, lit) backdrop they read like the navigation's selection. Only runs
+    // qualify: anti-aliased glyph fringes don't.
     int pageGrey = Channel(s.background, 0);
     bool neutralPage = s.hostsCharts && s.background == RGB(pageGrey, pageGrey, pageGrey);
     int tintGrey = pageGrey * tint / 255;
@@ -1189,6 +1190,7 @@ void PresentPending(HWND main) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     FlushClears(main);
     for (auto& [list, s] : g_surfaces) {
+        if (s.depth > 0) continue;  // Still being drawn: its own EndRedirect presents it.
         if (!IsRectEmpty(&s.pending) && IsWindow(list) && GetAncestor(list, GA_ROOT) == main) {
             PresentNow(list, s, s.pending);
         }
@@ -1580,7 +1582,10 @@ void Present(HWND hwnd, ListSurface& s, const RECT& rc) {
         FlushClears(main);
     }
     if (g_pendingClears.find(main) == g_pendingClears.end()) {
-        PresentNow(hwnd, s, rc);
+        RECT all;
+        UnionRect(&all, &rc, &s.pending);  // Held while it was drawn (see PresentPending).
+        s.pending = {};
+        PresentNow(hwnd, s, all);
         return;
     }
     UnionRect(&s.pending, &s.pending, &rc);
@@ -1881,7 +1886,7 @@ constexpr float kThumbWidth = 6;
 constexpr float kIndicatorInset = 3;  // From the outer edge.
 constexpr float kArrowHeight = 4;
 
-bool PageBackground(HWND chart, DWORD* background);
+bool PageBackground(HWND chart, DWORD* background, bool fromChart = false);
 
 bool HasScrollBars(HWND hwnd) {
     return IsScrollBarControl(hwnd) || (GetWindowLongPtrW(hwnd, GWL_STYLE) & (WS_VSCROLL | WS_HSCROLL));
@@ -2873,11 +2878,11 @@ HDC BeginRedirect(HWND hwnd, HDC realDc) {
 // A chart's own most common colour is its fill once usage passes half (memory, GPU memory), which
 // would turn the empty part opaque. Its background is the one of the DirectUI page it sits on.
 // Called under g_mutex.
-bool PageBackground(HWND chart, DWORD* background) {
+bool PageBackground(HWND chart, DWORD* background, bool fromChart) {
     for (HWND parent = GetParent(chart); parent; parent = GetParent(parent)) {
         auto it = g_surfaces.find(parent);
         if (it != g_surfaces.end() && it->second.hasBackground && !it->second.inheritsBackground) {
-            it->second.hostsCharts = true;
+            it->second.hostsCharts |= fromChart;  // Scroll bars ask too, on every page.
             *background = it->second.background;
             return true;
         }
@@ -2915,7 +2920,7 @@ HDC EndRedirect(HWND hwnd, HDC dc, RECT rc, bool* redirected) {
             SetRectEmpty(&rc);
         }
         DWORD background;
-        s.inheritsBackground = PageBackground(hwnd, &background);
+        s.inheritsBackground = PageBackground(hwnd, &background, true);
         if (s.inheritsBackground) {
             s.background = background;
             s.hasBackground = true;
