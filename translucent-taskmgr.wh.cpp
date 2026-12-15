@@ -149,6 +149,7 @@ struct ListSurface {
     int height = 0;
     DWORD background = 0;
     bool hasBackground = false;
+    bool fresh = false;  // Reallocated and not yet drawn into.
     bool inheritsBackground = false;  // A chart: background taken from its page (see PageBackground).
     int tint = -1;                    // The tint alpha the image was last rebuilt with.
     RECT pending{};          // Drawn but not yet copied to the main window.
@@ -255,6 +256,7 @@ bool EnsureSurface(ListSurface& s, HDC reference, int width, int height) {
     s.background = background;
     s.hasBackground = hasBackground;
     s.inheritsBackground = inherits;
+    s.fresh = true;
     BITMAPINFO bi{};
     bi.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB};
     s.bitmap = CreateDIBSection(reference, &bi, DIB_RGB_COLORS, (void**)&s.bits, nullptr, 0);
@@ -1992,7 +1994,7 @@ void DrawScrollBars(HWND hwnd, ScrollBarView& view) {
     RECT window;
     if (!view.laidOut || !BarBackground(hwnd, &background) || !GetWindowRect(hwnd, &window) ||
         !EnsureSurface(view.image, nullptr, window.right - window.left, window.bottom - window.top)) {
-        return;  // Drawn once the page underneath has painted (see RedrawScrollBarsOf).
+        return;  // Drawn once a page colour is known (see RedrawScrollBarsOf).
     }
     ListSurface& s = view.image;
     // A list view's non-client bars share a window-sized bitmap. Never
@@ -2872,7 +2874,7 @@ HDC EndRedirect(HWND hwnd, HDC dc, RECT rc, bool* redirected) {
         // During resize chartv can acquire and release the new DC before
         // copying any pixels. Leave that empty DIB transparent; rebuilding
         // its alpha would turn every zero into opaque black.
-        if (!s.hasBackground && std::all_of(s.bits, s.bits + s.width * s.height,
+        if (s.fresh && std::all_of(s.bits, s.bits + s.width * s.height,
                                            [](DWORD pixel) { return pixel == 0; })) {
             SetRectEmpty(&rc);
         }
@@ -2884,6 +2886,7 @@ HDC EndRedirect(HWND hwnd, HDC dc, RECT rc, bool* redirected) {
         }
     }
     if (!IsRectEmpty(&rc)) {
+        s.fresh = false;
         bool hadBackground = s.hasBackground;
         DWORD oldBackground = s.background;
         int oldTint = s.tint;
