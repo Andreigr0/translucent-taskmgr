@@ -247,7 +247,14 @@ bool EnsureSurface(ListSurface& s, HDC reference, int width, int height) {
     if (s.dc && s.width == width && s.height == height) {
         return true;
     }
+    // A resize keeps the window's background: until the next large repaint, a page measured
+    // afresh would leave its charts without a background (their fill then turns transparent).
+    DWORD background = s.background;
+    bool hasBackground = s.hasBackground, inherits = s.inheritsBackground;
     FreeSurface(s);
+    s.background = background;
+    s.hasBackground = hasBackground;
+    s.inheritsBackground = inherits;
     BITMAPINFO bi{};
     bi.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB};
     s.bitmap = CreateDIBSection(reference, &bi, DIB_RGB_COLORS, (void**)&s.bits, nullptr, 0);
@@ -2837,7 +2844,9 @@ bool PageBackground(HWND chart, DWORD* background) {
             return true;
         }
     }
-    return false;
+    // A page not painted yet: the last page colour, never the chart's own fill.
+    *background = g_pageColor;
+    return *background != kNoColor;
 }
 
 // Ends a redirection: rebuilds alpha of the drawn rect and presents it. Returns the real DC to
