@@ -149,6 +149,7 @@ struct ListSurface {
     int height = 0;
     DWORD background = 0;
     bool hasBackground = false;
+    bool hostsCharts = false;  // Performance page: device selection drawn as a dimmed backdrop.
     bool fresh = false;  // Reallocated and not yet drawn into.
     bool inheritsBackground = false;  // A chart: background taken from its page (see PageBackground).
     int tint = -1;                    // The tint alpha the image was last rebuilt with.
@@ -196,6 +197,10 @@ bool g_addedClipChildren = false;
 
 // Cleared together with the next presentation, so the old page stays until the new one is drawn.
 std::unordered_map<HWND, std::vector<RECT>> g_pendingClears;
+// When each main window's first pending clear was queued. WM_TIMER waits while input keeps
+// arriving (a splitter or chart drag), so held paints are also shown once this is a frame old.
+std::unordered_map<HWND, ULONGLONG> g_clearsSince;
+constexpr ULONGLONG kMaxHeldPaint = 16;
 std::unordered_map<HWND, ListSurface> g_surfaces;
 // Scroll bars, drawn by the mod (see the scroll bar section). Guarded by g_mutex.
 std::unordered_map<HWND, ScrollBarView> g_scrollBars;
@@ -251,11 +256,12 @@ bool EnsureSurface(ListSurface& s, HDC reference, int width, int height) {
     // A resize keeps the window's background: until the next large repaint, a page measured
     // afresh would leave its charts without a background (their fill then turns transparent).
     DWORD background = s.background;
-    bool hasBackground = s.hasBackground, inherits = s.inheritsBackground;
+    bool hasBackground = s.hasBackground, inherits = s.inheritsBackground, charts = s.hostsCharts;
     FreeSurface(s);
     s.background = background;
     s.hasBackground = hasBackground;
     s.inheritsBackground = inherits;
+    s.hostsCharts = charts;
     s.fresh = true;
     BITMAPINFO bi{};
     bi.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB};
@@ -379,6 +385,11 @@ void BuildAlphaTables(DWORD bg, int tint, AlphaTables& t) {
     }
 }
 
+// Selection/hover fills: at most this far from the page grey, shown this much stronger.
+constexpr int kSubtleFillRange = 24;
+constexpr int kSubtleFillGain = 2;
+constexpr int kSubtleFillMax = 32;
+
 // Rebuilds premultiplied alpha: background -> tint alpha, far from background -> opaque.
 void RebuildAlpha(HWND hwnd, ListSurface& s, const RECT& rc) {
     // A small repainted rect can be mostly text, so the background is taken from large repaints only
@@ -407,6 +418,12 @@ void RebuildAlpha(HWND hwnd, ListSurface& s, const RECT& rc) {
         tablesTint = tint;
     }
     const AlphaTables& t = tables;
+    // On the Performance page, selection and hover fills differ from a neutral page by a few levels (F6 on white). Unblended
+    // like text they would all but vanish; shown as a dimmed (or, on a dark page, lit) backdrop they
+    // read like the navigation's selection. Only runs qualify: anti-aliased glyph fringes don't.
+    int pageGrey = Channel(s.background, 0);
+    bool neutralPage = s.hostsCharts && s.background == RGB(pageGrey, pageGrey, pageGrey);
+    int tintGrey = pageGrey * tint / 255;
     // Runs of one colour (the background, row fills) are most of the pixels: the previous result is
     // reused (a maximized 4K page is rebuilt on every scroll step).
     DWORD lastIn = 0, lastOut = 0;
@@ -419,8 +436,19 @@ void RebuildAlpha(HWND hwnd, ListSurface& s, const RECT& rc) {
                 row[x] = lastOut;
                 continue;
             }
+            bool run = (haveLast && ((lastIn ^ c) & 0xFFFFFF) == 0) ||
+                       (x + 1 < rc.right && ((row[x + 1] ^ c) & 0xFFFFFF) == 0);
             lastIn = c;
             int b = c & 0xFF, g = (c >> 8) & 0xFF, r = (c >> 16) & 0xFF;
+            int delta = b - pageGrey;
+            if (neutralPage && run && b == g && b == r && delta != 0 && std::abs(delta) <= kSubtleFillRange) {
+                int dim = std::min(kSubtleFillMax, std::abs(delta) * kSubtleFillGain);
+                int a = tint + dim * (255 - tint) / 255;
+                int v = tintGrey * (255 - dim) / 255 + (delta > 0 ? dim : 0);
+                row[x] = lastOut = DWORD(a) << 24 | DWORD(v) * 0x010101u;
+                haveLast = true;
+                continue;
+            }
             int coverage = (t.coverage[0][b] + t.coverage[1][g] + t.coverage[2][r]) / 3;
             int a = t.alpha[coverage];
             // The pixel is coverage*text + (1-coverage)*background. Shown over the backdrop it should be
@@ -1146,6 +1174,7 @@ void FlushClears(HWND main) {
         ReleaseDC_Original(main, dc);
     }
     g_pendingClears.erase(clears);
+    g_clearsSince.erase(main);
     for (auto& [hwnd, view] : g_scrollBars) {
         if (view.image.dc && IsWindow(hwnd) && GetAncestor(hwnd, GA_ROOT) == main) {
             PresentScrollBarsNow(hwnd, view.image);
@@ -1517,6 +1546,7 @@ LRESULT CALLBACK MainSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PT
                 std::lock_guard<std::recursive_mutex> lock(g_mutex);
                 g_mainWindows.erase(hwnd);
                 g_pendingClears.erase(hwnd);
+                g_clearsSince.erase(hwnd);
             }
             // The timers die with the window; a later main window starts with no state of this one.
             g_frameChangeDropped = false;
@@ -1554,6 +1584,10 @@ void Present(HWND hwnd, ListSurface& s, const RECT& rc) {
         return;
     }
     UnionRect(&s.pending, &s.pending, &rc);
+    if (auto since = g_clearsSince.find(main);
+        since != g_clearsSince.end() && GetTickCount64() - since->second >= kMaxHeldPaint) {
+        PresentPending(main);
+    }
 }
 
 // Scrolling moves pixels inside the (invisible) host and repaints only the area uncovered. The
@@ -1621,6 +1655,7 @@ void ClearInMain(HWND hwnd, const RECT& screenRect) {
         auto& clears = g_pendingClears[main];
         first = clears.empty();
         clears.push_back(rc);
+        if (first) g_clearsSince[main] = GetTickCount64();
     }
     RedrawWindow(main, &rc, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
     // The list host is layered, so the main window's invalidation does not reach it: the page
@@ -2842,6 +2877,7 @@ bool PageBackground(HWND chart, DWORD* background) {
     for (HWND parent = GetParent(chart); parent; parent = GetParent(parent)) {
         auto it = g_surfaces.find(parent);
         if (it != g_surfaces.end() && it->second.hasBackground && !it->second.inheritsBackground) {
+            it->second.hostsCharts = true;
             *background = it->second.background;
             return true;
         }
@@ -3775,6 +3811,7 @@ void FreeAllSurfaces() {
     g_scrollBars.clear();
     g_paneBars.clear();
     g_pendingClears.clear();
+    g_clearsSince.clear();
 }
 
 void LoadSettings() {
