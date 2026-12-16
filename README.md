@@ -18,8 +18,9 @@ Install it from Windhawk (search for "Translucent Task Manager"), or create a ne
 Requires Windows 11 22H2 or later. Transparency effects must be on (Settings > Personalization > Colors).
 Like every acrylic window, it turns opaque while inactive.
 
-If the mod is enabled while Task Manager is open and minimized, maximized or snapped, the header of the page shown
-becomes transparent after the next page switch. Disabling the mod puts Task Manager back as it was, except:
+If the mod is enabled while Task Manager is open, it finds the page shown through Task Manager's symbols. Should they
+be unavailable and the window be minimized, maximized or snapped, the header of that page becomes transparent after
+the next page switch. Disabling the mod puts Task Manager back as it was, except:
 - until Task Manager is restarted, the page backgrounds no longer follow theme changes;
 - list views given the system colours in place of "default" after a live theme switch keep them until Task
   Manager sets their colours again.
